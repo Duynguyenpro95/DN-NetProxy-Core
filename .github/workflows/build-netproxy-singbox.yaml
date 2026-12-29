@@ -1,0 +1,371 @@
+name: Build NetProxy sing-box (7-Mode Auto Spoof SNI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Phiên bản Release (VD: v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+      NDK_VERSION: '30.0.16248370'
+
+    steps:
+      - name: Read NetProxy sing-box version & build tags
+        id: meta
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/NetProxy-Project/NetProxy/main/.github/resources.json -o resources.json
+          REPO=$(jq -r '.singBox.repo' resources.json)
+          VER=$(jq -r '.singBox.currentVersion' resources.json)
+          TAGS=$(jq -r '.singBox.buildTags | join(",")' resources.json)
+          echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tags=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Target: $REPO @ $VER (tags: $TAGS)"
+
+      - name: Checkout reF1nd/sing-box
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.meta.outputs.repo }}
+          ref: ${{ steps.meta.outputs.version }}
+          fetch-depth: 1
+          path: sing-box
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: sing-box/go.mod
+          cache: false
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
+        run: |
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            --channel=0 \
+            --install "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+
+      - name: Inject 7-Mode Auto Spoof SNI (decoy222 + low-ttl + spoof.conf)
+        run: |
+          set -e
+
+          # 1. Copy pure-Go decoy & 7-mode tlsspoof from mihomo-silverwolfs
+          git clone --depth 1 -b SilverWolfs https://github.com/vincentng295/mihomo-silverwolfs.git /tmp/silverwolfs
+          mkdir -p sing-box/common/dnspoof
+          cp -r /tmp/silverwolfs/component/decoy sing-box/common/dnspoof/decoy
+          cp -r /tmp/silverwolfs/component/tlsspoof sing-box/common/dnspoof/tlsspoof
+          rm -rf /tmp/silverwolfs
+
+          # Remove test files to avoid unnecessary test-only deps
+          find sing-box/common/dnspoof -name '*_test.go' -delete
+
+          # Rewrite internal import paths to sing-box module
+          python3 - <<'PY'
+          import glob, os
+
+          for root, _, files in os.walk("sing-box/common/dnspoof"):
+              for fn in files:
+                  if fn.endswith(".go"):
+                      p = os.path.join(root, fn)
+                      s = open(p, encoding="utf-8").read()
+                      s = s.replace("github.com/metacubex/mihomo/component/decoy", "github.com/sagernet/sing-box/common/dnspoof/decoy")
+                      s = s.replace("github.com/metacubex/mihomo/component/tlsspoof", "github.com/sagernet/sing-box/common/dnspoof/tlsspoof")
+                      open(p, "w", encoding="utf-8").write(s)
+          PY
+
+          # 2. Add common/tls/dn_autospoof.go (reads /data/adb/netproxy/spoof.conf & wraps Conn)
+          cat <<'EOF' > sing-box/common/tls/dn_autospoof.go
+          package tls
+
+          import (
+          	"context"
+          	"net"
+          	"os"
+          	"strconv"
+          	"strings"
+          	"sync"
+
+          	dndecoy "github.com/sagernet/sing-box/common/dnspoof/decoy"
+          	dntls "github.com/sagernet/sing-box/common/dnspoof/tlsspoof"
+          	"github.com/sagernet/sing-box/option"
+          	M "github.com/sagernet/sing/common/metadata"
+          )
+
+          const dnSpoofConfPath = "/data/adb/netproxy/spoof.conf"
+
+          type dnSpoofConfig struct {
+          	enable bool
+          	method string
+          	sni    string
+          	count  int
+          	ttl    int
+          }
+
+          var (
+          	dnCfgMu    sync.Mutex
+          	dnCfgMtime int64
+          	dnCfgCache = dnSpoofConfig{
+          		enable: true,
+          		method: "decoy222",
+          		sni:    "",
+          		count:  1,
+          		ttl:    0,
+          	}
+          )
+
+          func loadDnSpoofConfig() dnSpoofConfig {
+          	dnCfgMu.Lock()
+          	defer dnCfgMu.Unlock()
+
+          	st, err := os.Stat(dnSpoofConfPath)
+          	if err != nil {
+          		return dnCfgCache
+          	}
+          	mt := st.ModTime().UnixNano()
+          	if mt == dnCfgMtime {
+          		return dnCfgCache
+          	}
+          	raw, err := os.ReadFile(dnSpoofConfPath)
+          	if err != nil {
+          		return dnCfgCache
+          	}
+
+          	cfg := dnSpoofConfig{
+          		enable: true,
+          		method: "decoy222",
+          		sni:    "",
+          		count:  1,
+          		ttl:    0,
+          	}
+          	for _, line := range strings.Split(string(raw), "\n") {
+          		line = strings.TrimSpace(line)
+          		if line == "" || strings.HasPrefix(line, "#") {
+          			continue
+          		}
+          		if idx := strings.Index(line, "#"); idx >= 0 {
+          			line = strings.TrimSpace(line[:idx])
+          		}
+          		sep := ":"
+          		if !strings.Contains(line, ":") && strings.Contains(line, "=") {
+          			sep = "="
+          		}
+          		parts := strings.SplitN(line, sep, 2)
+          		if len(parts) != 2 {
+          			continue
+          		}
+          		k := strings.ToLower(strings.TrimSpace(parts[0]))
+          		v := strings.Trim(strings.TrimSpace(parts[1]), "\"'")
+          		switch k {
+          		case "enable":
+          			cfg.enable = strings.EqualFold(v, "true") || v == "1" || strings.EqualFold(v, "on")
+          		case "spoof-method", "method":
+          			if v != "" {
+          				cfg.method = strings.ToLower(v)
+          			}
+          		case "spoof-sni", "sni":
+          			if v != "" && !strings.EqualFold(v, "auto") {
+          				cfg.sni = strings.TrimSuffix(strings.ToLower(v), ".")
+          			}
+          		case "spoof-count", "count":
+          			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+          				cfg.count = n
+          			}
+          		case "spoof-ttl", "ttl":
+          			if n, err := strconv.Atoi(v); err == nil && n >= 0 && n <= 255 {
+          				cfg.ttl = n
+          			}
+          		}
+          	}
+          	dnCfgCache = cfg
+          	dnCfgMtime = mt
+          	return cfg
+          }
+
+          type dnSpoofRuntime struct {
+          	sni    string
+          	method dntls.Method
+          	count  int
+          	ttl    uint8
+          	decoy  *dndecoy.Option
+          }
+
+          func dnBuildAutoSpoof(serverAddress string, serverName string, options option.OutboundTLSOptions) *dnSpoofRuntime {
+          	// Skip if user explicitly set spoof in sing-box JSON, or non-applicable TLS
+          	if options.Spoof != "" || options.DisableSNI || serverName == "" || M.ParseAddr(serverName).IsValid() {
+          		return nil
+          	}
+          	if options.Reality != nil && options.Reality.Enabled {
+          		return nil
+          	}
+          	// Skip well-known DoH/DNS hosts
+          	snLower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(serverName)), ".")
+          	switch snLower {
+          	case "cloudflare-dns.com", "dns.google", "dns.alidns.com", "doh.pub", "dns.quad9.net":
+          		return nil
+          	}
+
+          	cfg := loadDnSpoofConfig()
+          	if !cfg.enable {
+          		return nil
+          	}
+
+          	targetSNI := cfg.sni
+          	if targetSNI == "" {
+          		// Auto mode: use node's serverAddress if it's a valid domain != serverName
+          		addr := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(serverAddress)), ".")
+          		if addr == "" || M.ParseAddr(addr).IsValid() || strings.EqualFold(addr, snLower) {
+          			return nil
+          		}
+          		targetSNI = addr
+          	} else if strings.EqualFold(targetSNI, snLower) {
+          		return nil
+          	}
+
+          	sni, method, err := dntls.ParseOptions(targetSNI, cfg.method)
+          	if err != nil {
+          		return nil
+          	}
+          	ttl, err := dntls.ParseTTL(method, int32(cfg.ttl))
+          	if err != nil {
+          		ttl = 0
+          	}
+          	rt := &dnSpoofRuntime{
+          		sni:    sni,
+          		method: method,
+          		count:  cfg.count,
+          		ttl:    ttl,
+          	}
+          	if method == dntls.MethodDecoy222 {
+          		drop := "auto"
+          		if ttl != 0 {
+          			drop = strconv.Itoa(int(ttl))
+          		}
+          		opt, ok := dndecoy.Parse("hello." + drop + "." + sni)
+          		if !ok {
+          			return nil
+          		}
+          		rt.decoy = opt
+          	}
+          	return rt
+          }
+
+          func (r *dnSpoofRuntime) wrap(conn net.Conn) (net.Conn, error) {
+          	if r.decoy != nil {
+          		return dndecoy.NewConn(context.Background(), conn, r.decoy, dndecoy.DialControllers())
+          	}
+          	return dntls.NewConn(conn, r.method, r.sni, r.count, r.ttl)
+          }
+          EOF
+
+          # 3. Hook common/tls/client.go, std_client.go, utls_client.go
+          python3 - <<'PY'
+          # Hook client.go
+          p = "sing-box/common/tls/client.go"
+          s = open(p, encoding="utf-8").read()
+          t1 = "type clientHelloOptions struct {\n\tfragment              option.TLSFragment\n\tfragmentFallbackDelay time.Duration\n\tspoof                 string\n\tspoofMethod           tlsspoof.Method\n}"
+          assert t1 in s, "clientHelloOptions struct not found"
+          s = s.replace(
+              t1,
+              "type clientHelloOptions struct {\n\tfragment              option.TLSFragment\n\tfragmentFallbackDelay time.Duration\n\tspoof                 string\n\tspoofMethod           tlsspoof.Method\n\tdnAutoSpoof           *dnSpoofRuntime\n}",
+              1
+          )
+          t2 = "\tif o.spoof != \"\" {\n\t\treturn tlsspoof.NewConn(conn, o.spoofMethod, o.spoof)\n\t}"
+          assert t2 in s, "wrapConn spoof hook not found"
+          s = s.replace(
+              t2,
+              t2 + "\n\tif o.dnAutoSpoof != nil {\n\t\treturn o.dnAutoSpoof.wrap(conn)\n\t}",
+              1
+          )
+          open(p, "w", encoding="utf-8").write(s)
+
+          # Hook std_client.go & utls_client.go
+          for fn in ["sing-box/common/tls/std_client.go", "sing-box/common/tls/utls_client.go"]:
+              s = open(fn, encoding="utf-8").read()
+              t = "\tclientHello, err := parseClientHelloOptions(serverName, options)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n"
+              assert t in s, f"parseClientHelloOptions call not found in {fn}"
+              s = s.replace(
+                  t,
+                  t + "\tclientHello.dnAutoSpoof = dnBuildAutoSpoof(serverAddress, serverName, options)\n",
+                  1
+              )
+              open(fn, "w", encoding="utf-8").write(s)
+          PY
+
+      - name: Build sing-box for Android arm64 (matching NetProxy)
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          CGO_ENABLED: '1'
+          GOOS: android
+          GOARCH: arm64
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -e
+          CC="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          test -x "$CC"
+          cd sing-box
+          CC="$CC" make build VERSION="${VERSION#v}"
+          file sing-box
+          ls -lh sing-box
+          mkdir -p ../release_files
+          cp sing-box ../release_files/sing-box
+
+      - name: Prepare spoof.conf
+        run: |
+          cat <<'EOF' > release_files/spoof.conf
+          # ==========================================================
+          # Cấu hình Auto Spoof SNI cho NetProxy (sing-box 7 chế độ)
+          # Chép file này vào: /data/adb/netproxy/spoof.conf
+          # Chỉnh xong nhớ Tắt -> Bật lại NetProxy để áp dụng!
+          # ==========================================================
+
+          # 1. Bật / tắt Auto Spoof SNI (true = bật, false = tắt)
+          enable: true
+
+          # 2. Chọn 1 trong 7 phương thức giả mạo (xóa dấu # ở ĐÚNG 1 dòng bạn muốn dùng):
+          spoof-method: decoy222
+          # spoof-method: wrong-sequence
+          # spoof-method: wrong-checksum
+          # spoof-method: wrong-ack
+          # spoof-method: wrong-md5
+          # spoof-method: wrong-timestamp
+          # spoof-method: low-ttl
+
+          # 3. Tên miền giả (tách biệt 2 chế độ rõ ràng):
+          #    - Để dấu # ở dòng dưới (hoặc ghi auto) = TỰ ĐỘNG lấy tên miền server theo từng node
+          #    - Xóa dấu # và ghi tên miền cụ thể     = ÉP CỨNG dùng tên miền đó cho mọi node
+          # spoof-sni: www.speedtest.net
+
+          # 4. Số gói giả gửi ra trước khi bắt tay TLS thật (khuyên dùng: 1 hoặc 2)
+          spoof-count: 1
+
+          # 5. TTL gói giả (giá trị 1-255, chỉ áp dụng khi dùng low-ttl hoặc decoy222)
+          #    - Để dấu # ở đầu dòng = auto (tự động dò TTL, khuyên dùng)
+          #    - Muốn cố định TTL (VD: 3 hoặc 4) thì xóa dấu # ở dòng dưới:
+          # spoof-ttl: 4
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag }}
+          name: "NetProxy sing-box ${{ inputs.release_tag }} (7-Mode Auto Spoof SNI)"
+          body: |
+            ## Nhân `sing-box` Auto Spoof SNI (đủ 7 chế độ) cho NetProxy (`android/arm64`)
+            - **Phiên bản lõi:** `${{ steps.meta.outputs.version }}` (tự động khớp 100% với NetProxy mới nhất, hỗ trợ eBPF/TUN)
+            - **Hỗ trợ đủ 7 chế độ:** `decoy222`, `wrong-sequence`, `wrong-checksum`, `wrong-ack`, `wrong-md5`, `wrong-timestamp`, `low-ttl`
+            - **Cách cài:**
+              1. Tắt NetProxy.
+              2. Chép file `sing-box` đè vào `/data/adb/modules/netproxy/bin/sing-box` (đặt quyền `0755`).
+              3. Chép file `spoof.conf` vào `/data/adb/netproxy/spoof.conf` (chỉnh chế độ & tên miền giả bằng dấu `#`).
+              4. Bật lại NetProxy là **toàn bộ node trong Subscription** tự động chạy Spoof SNI!
+          files: release_files/*
