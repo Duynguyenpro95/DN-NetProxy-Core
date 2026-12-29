@@ -83,6 +83,58 @@ jobs:
                       open(p, "w", encoding="utf-8").write(s)
           PY
 
+          # Replace the 3 tiny mihomo bridge files in decoy (controllers.go, own.go, xerr.go) with standalone Go
+          cat <<'EOF' > sing-box/common/dnspoof/decoy/controllers.go
+          package decoy
+
+          var DialControllers = func() []Controller {
+          	return nil
+          }
+          EOF
+
+          cat <<'EOF' > sing-box/common/dnspoof/decoy/own.go
+          package decoy
+
+          import (
+          	"context"
+          	gonet "net"
+          )
+
+          func warnForeignAddress(_ context.Context, _ string, _ gonet.IP) {}
+          EOF
+
+          cat <<'EOF' > sing-box/common/dnspoof/decoy/xerr.go
+          package decoy
+
+          import (
+          	"context"
+          	"errors"
+          	"fmt"
+          	"strings"
+          )
+
+          func joinArgs(args []any) string {
+          	var b strings.Builder
+          	for _, a := range args {
+          		fmt.Fprint(&b, a)
+          	}
+          	return b.String()
+          }
+
+          func newError(args ...any) error {
+          	if len(args) > 0 {
+          		if err, ok := args[len(args)-1].(error); ok {
+          			return fmt.Errorf("%s%w", joinArgs(args[:len(args)-1]), err)
+          		}
+          	}
+          	return errors.New(joinArgs(args))
+          }
+
+          func logDebug(_ context.Context, _ ...any)   {}
+          func logInfo(_ context.Context, _ ...any)    {}
+          func logWarning(_ context.Context, _ ...any) {}
+          EOF
+
           # 2. Add common/tls/dn_autospoof.go (reads /data/adb/netproxy/spoof.conf & wraps Conn)
           cat <<'EOF' > sing-box/common/tls/dn_autospoof.go
           package tls
